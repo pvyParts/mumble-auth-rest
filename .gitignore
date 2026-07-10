@@ -45,3 +45,5 @@ venv
 *~
 
 settings.py
+
+staticfiles/

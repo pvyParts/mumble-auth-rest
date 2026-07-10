@@ -3,3 +3,4 @@ Django==5.2.6
 django-ninja==1.4.3
 passlib
 zeroc-ice
+whitenoise==6.9.0
