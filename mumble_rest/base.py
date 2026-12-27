@@ -148,3 +148,6 @@ LOGGING = {
         "level": "INFO",
     },
 }
+
+# Channel imports for a large server are several MB, Django's default limit is 2.5MB
+DATA_UPLOAD_MAX_MEMORY_SIZE = 50 * 1024 * 1024

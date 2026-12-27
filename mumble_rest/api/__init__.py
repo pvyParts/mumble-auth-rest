@@ -11,7 +11,7 @@ from .servers import ServerEndpoints
 from .users import UserEndpoints, get_registered_user
 from .acls import ACLEndpoints
 from .active import ActiveEndpoints
-from .utils import ACLGroup, get_server_conf, get_server_port, check_user_pass, get_active_username, get_channel_acls, get_registered_user_id, obj_to_dict, register_user, set_channel_acls, unregister_user, update_user_pass
+from .utils import ACLGroup, get_server_conf, get_server_port, check_user_pass, get_active_sessions, is_valid_username, get_channel_acls, get_registered_user_id, obj_to_dict, register_user, set_channel_acls, unregister_user, rename_user, update_user_pass
 from .channels import ChannelImportRequest, export_channels, import_channels
 from ninja.security import APIKeyHeader
 from mumble_rest.models import APIKey
@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 class api_key(APIKeyHeader):
     def authenticate(self, request: HttpRequest, key: Optional[str]) -> Optional[Any]:
         test = False
-        for t in APIKey.objects.all():
+        for t in APIKey.objects.filter(enabled=True):
             _t = t.test(key)
             if _t:
                 logger.info(f"{request} - {t.name} - success")
@@ -177,6 +177,29 @@ def get_auth_update_groups(
     }
 
 
+@api.get(
+    "/auth/users",
+    response={
+        200: list[dict],
+        404: dict,
+    },
+    tags=["Auth"]
+)
+def get_auth_users(request, server_id: int = 0):
+    """
+        List the id and name of every registered user
+    """
+    server = Meta.meta.getServer(server_id)
+    # Return 404 if not found
+    if server is None:
+        return 404, {"error": "Server Not Found"}
+
+    return 200, [
+        {"user_id": uid, "user_name": name}
+        for uid, name in server.getRegisteredUsers("").items()
+    ]
+
+
 @api.delete(
     "auth/users/delete",
     response={
@@ -189,11 +212,14 @@ def delete_user_id(
     request,
     server_id: int,
     user_id: Optional[int] = None,
+    user_name: Optional[str] = None,
 ):
     """
-        Delete user from server
+        Delete user from server.
+        Mumble reuses the ids of deleted users, so when user_name is given it
+        decides which registration is deleted and user_id is ignored.
     """
-    if user_id is None:
+    if user_id is None and not user_name:
         return 404, {"error": "User ID Required"}
 
     server = Meta.meta.getServer(server_id)
@@ -201,6 +227,11 @@ def delete_user_id(
     # Return 404 if not found
     if server is None:
         return 404, {"error": "Server Not Found"}
+
+    if user_name:
+        user_id = get_registered_user_id(server, user_name)
+        if not user_id:
+            return 404, {"error": "User Not Found"}
 
     user = get_registered_user(server, user_id)
     if not user:
@@ -211,6 +242,55 @@ def delete_user_id(
     return 200, {
         "user_id": user_id,
         "kicked": 'Success'
+    }
+
+
+@api.post(
+    "/auth/users/rename",
+    response={
+        200: dict,
+        400: dict,
+        404: dict,
+        409: dict,
+    },
+    tags=["Auth"]
+)
+def post_auth_rename_user(
+    request,
+    user_id: Form[int],
+    user_name: Form[str],
+    new_name: Form[str],
+    server_id: int = 0
+):
+    """
+        Rename a user, keeping their id, password and groups.
+        Safe to repeat. Connected users show the old name until they reconnect.
+    """
+    server = Meta.meta.getServer(server_id)
+
+    # Return 404 if not found
+    if server is None:
+        return 404, {"error": "Server Not Found"}
+
+    # Mumble only checks names when registering, not when renaming
+    if not is_valid_username(Meta.meta, server, new_name):
+        return 400, {"error": "Invalid Name"}
+
+    uid = get_registered_user_id(server, user_name)
+    new_uid = get_registered_user_id(server, new_name)
+    if not uid and new_uid == user_id:
+        # Already renamed, by a request whose reply was lost
+        uid = new_uid
+    if not uid:
+        return 404, {"error": "User Not Found"}
+    if new_uid is not False and new_uid != uid:
+        return 409, {"error": "Name Taken"}
+
+    rename_user(server, uid, new_name)
+
+    return 200, {
+        "user_id": uid,
+        "user_name": new_name,
     }
 
 
@@ -232,14 +312,15 @@ def delete_users_kick(request, server_id: int, user_name: str = "", reason: str 
     if server is None:
         return 404, {"error": "Server Not Found"}
 
-    user = get_active_username(server, user_name)
-    if not user:
+    users = get_active_sessions(server, user_name)
+    if not users:
         return 404, {"error": "User Not Found"}
 
-    server.kickUser(user.get("session"), reason)
+    for user in users:
+        server.kickUser(user.get("session"), reason)
 
     return 200, {
-        "user_id": user.get("userid"),
+        "user_id": users[0].get("userid"),
         "kicked": 'Success'
     }
 
@@ -356,8 +437,10 @@ def get_channel_export(request, server_id: int):
 def post_channel_import(request, server_id: int, body: ChannelImportRequest):
     """
     Overwrite all channels on the server with the provided config.
-    All existing non-root channels are deleted first.
-    Groups referencing unknown user IDs are silently filtered.
+    All existing non-root channels are deleted first. If that fails the import stops,
+    and can be run again.
+    Members of groups that already exist on the root channel are kept.
+    ACLs for individual users are skipped, as user ids differ between servers.
     """
     server = Meta.meta.getServer(server_id)
     if server is None:

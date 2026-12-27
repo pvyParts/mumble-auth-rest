@@ -6,10 +6,13 @@ Utilities used within the application.
 :license:   MIT, see README for more details.
 """
 
+import re
 from builtins import int
 from dataclasses import dataclass
 from django.utils import timezone
 from ..mumble_ice import Meta, MumbleServer
+
+DEFAULT_USERNAME_PATTERN = r"[ -=\w\[\]\{\}\(\)\@\|\.]+"
 
 
 def obj_to_dict(obj):
@@ -21,7 +24,8 @@ def obj_to_dict(obj):
     if isinstance(obj, (bool, int, float, str)):
         return obj
 
-    if type(obj) in (list, tuple):
+    # Ice 3.8 returns byte sequences (eg. a user's address) as bytes, not a tuple
+    if type(obj) in (list, tuple, bytes):
         return [obj_to_dict(item) for item in obj]
 
     if type(obj) == dict:
@@ -73,6 +77,33 @@ def get_active_username(server, user_name: str):
     return False
 
 
+def get_active_sessions(server, user_name: str):
+    """
+    Every connected session of a user.
+    A renamed user shows their old name until they reconnect, so registered users are matched by id.
+    """
+    uid = get_registered_user_id(server, user_name)
+    return [
+        u for u in obj_to_dict(server.getUsers()).values()
+        if (uid and u.get("userid") == uid)
+        or (u.get("name") == user_name and (not uid or u.get("userid") < 0))
+    ]
+
+
+def is_valid_username(meta, server, user_name: str):
+    """Mumble's own check, using the server's "username" setting."""
+    pattern = get_server_conf(meta, server, "username") or DEFAULT_USERNAME_PATTERN
+    try:
+        return bool(re.fullmatch(pattern, user_name, re.ASCII))
+    except re.error:
+        # A Qt pattern python can't read, fall back to the default
+        return bool(re.fullmatch(DEFAULT_USERNAME_PATTERN, user_name, re.ASCII))
+
+
+def rename_user(server, user_id: int, new_name: str):
+    server.updateRegistration(user_id, {MumbleServer.UserInfo.UserName: new_name})
+
+
 def get_registered_user(server, uid):
     try:
         return server.getRegistration(uid)
@@ -85,10 +116,8 @@ def get_registered_users(server, search_str):
 
 
 def get_registered_user_ids(server):
-    try:
-        return [id for id, _ in server.getRegisteredUsers("").items()]
-    except:
-        return []
+    # Errors must propagate: an empty list here would empty every synced group.
+    return list(server.getRegisteredUsers(""))
 
 
 def get_registered_user_id(server, user_name: str):

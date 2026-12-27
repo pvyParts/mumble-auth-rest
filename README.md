@@ -181,8 +181,10 @@ Create an API key in the admin at `http://localhost:8008/admin/`.
 Use [Gunicorn](https://gunicorn.org/) instead of the dev server:
 
 ```bash
-.venv/bin/gunicorn mumble_rest.wsgi:application --bind 127.0.0.1:8008 --workers 2
+.venv/bin/gunicorn mumble_rest.wsgi:application --bind 127.0.0.1:8008 --workers 2 --timeout 900
 ```
+
+The long timeout matters: importing channels to a large server takes minutes, and being killed part way leaves it half built.
 
 Nginx config to proxy in front of Gunicorn:
 

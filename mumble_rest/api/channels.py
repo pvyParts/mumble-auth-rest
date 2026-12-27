@@ -1,5 +1,9 @@
+import logging
+
 from ninja import Schema
 from ..mumble_ice import MumbleServer
+
+logger = logging.getLogger(__name__)
 
 
 class ChannelGroup(Schema):
@@ -43,6 +47,9 @@ def export_channels(server) -> list[dict]:
         for g in groups:
             if g.inherited:
                 continue
+            if cid != 0 and g.inherit and g.inheritable:
+                # Members aren't exported, and without them this only repeats the parent's group.
+                continue
             channel_groups.append({
                 "name": g.name,
                 "inherit": g.inherit,
@@ -75,6 +82,8 @@ def export_channels(server) -> list[dict]:
 
 def _apply_acls(server, channel_id: int, groups: list[ChannelGroup], acls: list[ChannelACL], inherit_acls: bool):
     _, existing_groups, _ = server.getACL(channel_id)
+    # setACL would turn inherited groups into copies on every single channel
+    existing_groups = [g for g in existing_groups if not g.inherited]
     existing_by_name = {g.name: g for g in existing_groups}
 
     for gdata in groups:
@@ -83,16 +92,20 @@ def _apply_acls(server, channel_id: int, groups: list[ChannelGroup], acls: list[
         else:
             g = MumbleServer.Group()
             g.name = gdata.name
+            g.add = []
+            g.remove = []
             existing_groups.append(g)
             existing_by_name[gdata.name] = g
 
         g.inherit = gdata.inherit
         g.inheritable = gdata.inheritable
-        g.add = []
-        g.remove = []
 
     new_acls = []
     for adata in acls:
+        if adata.userid >= 0:
+            # User ids differ between servers, this would apply to someone else.
+            logger.warning(f"Skipping ACL for user id {adata.userid} on channel {channel_id}")
+            continue
         a = MumbleServer.ACL()
         a.applyHere = adata.apply_here
         a.applySubs = adata.apply_subs
@@ -105,15 +118,32 @@ def _apply_acls(server, channel_id: int, groups: list[ChannelGroup], acls: list[
     server.setACL(channel_id, new_acls, existing_groups, inherit_acls)
 
 
+def _remove_channels(server):
+    """
+    Remove every channel except root, deepest first.
+    Removing a parent takes its whole tree in one call, which can run past the Ice timeout.
+    Errors propagate, or the import would carry on with old channels mixed in.
+    """
+    channels = server.getChannels()
+
+    def depth(cid):
+        steps = 0
+        while cid in channels and cid != 0:
+            cid = channels[cid].parent
+            steps += 1
+        return steps
+
+    for cid in sorted(channels, key=depth, reverse=True):
+        if cid == 0:
+            continue
+        try:
+            server.removeChannel(cid)
+        except MumbleServer.InvalidChannelException:
+            pass  # already gone, eg. a temporary channel that emptied
+
+
 def import_channels(server, channels: list[ChannelData]) -> dict:
-    # Remove all direct children of root (cascades to their descendants)
-    existing = server.getChannels()
-    for cid, ch in existing.items():
-        if cid != 0 and ch.parent == 0:
-            try:
-                server.removeChannel(cid)
-            except Exception:
-                pass
+    _remove_channels(server)
 
     id_map = {0: 0}
 
@@ -136,14 +166,17 @@ def import_channels(server, channels: list[ChannelData]) -> dict:
 
             new_id = server.addChannel(ch.name, id_map[ch.parent])
 
-            state = server.getChannelState(new_id)
-            state.description = ch.description
-            state.position = ch.position
-            server.setChannelState(state)
+            # Each write is slow in Mumble, so skip those that would only set defaults
+            if ch.description or ch.position:
+                state = server.getChannelState(new_id)
+                state.description = ch.description
+                state.position = ch.position
+                server.setChannelState(state)
 
             id_map[ch.id] = new_id
 
-            _apply_acls(server, new_id, ch.groups, ch.acls, ch.inherit_acls)
+            if ch.groups or ch.acls or not ch.inherit_acls:
+                _apply_acls(server, new_id, ch.groups, ch.acls, ch.inherit_acls)
 
         remaining = next_remaining
 
